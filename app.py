@@ -14,12 +14,13 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, mean_absolu
 
 st.set_page_config(page_title="Finance & Economics Forecasting", layout="wide")
 
+# LSTM results from the LSTM notebook (unemployment rate, 1 day ahead, 70/10/20 split)
+LSTM_RESULTS = pd.DataFrame({"MAE": [3.187, 3.190], "RMSE": [3.716, 3.712], "MAPE (%)": [57.47, 55.16]},
+                            index=["Mean baseline", "LSTM"])
+
 MACRO = ["Unemployment Rate (%)", "Inflation Rate (%)", "GDP Growth (%)", "Interest Rate (%)"]
 INDICES = ["S&P 500", "NASDAQ", "Dow Jones"]
 WINDOW = 10
-
-# LSTM results from our teammate's notebook (unemployment, 1 day ahead)
-LSTM_RESULT = {"MAE": 3.190, "RMSE": 3.712, "MAPE (%)": 55.16}
 
 
 @st.cache_data
@@ -87,7 +88,7 @@ indicator = st.sidebar.selectbox("Indicator", MACRO + [f"{i} close" for i in IND
 dmin, dmax = df["Date"].min().date(), df["Date"].max().date()
 date_range = st.sidebar.slider("Date range (zoom)", min_value=dmin, max_value=dmax, value=(dmin, dmax),
                                format="MMM YYYY")
-model_name = st.sidebar.selectbox("Model", ["Perceptron", "Neural Network", "Mean baseline"])
+model_name = st.sidebar.selectbox("Model", ["Perceptron", "Neural Network", "LSTM", "Mean baseline"])
 horizon = st.sidebar.radio("Forecast horizon (steps ahead)", [1, 7, 30], horizontal=True)
 st.sidebar.caption("Split: 70% train / 10% validation / 20% test, in time order. Input: last 10 values.")
 
@@ -128,49 +129,56 @@ with tab1:
 
 # ---------------- Tab 2: Forecast ----------------
 with tab2:
-    res = train_models(indicator, horizon)
-    st.subheader(f"{model_name}: predicting {indicator} {horizon} step(s) ahead (test period)")
-    s, b = res["scores"][model_name], res["scores"]["Mean baseline"]
-    c1, c2, c3 = st.columns(3)
-    for col, m in zip([c1, c2, c3], ["MAE", "RMSE", "MAPE (%)"]):
-        col.metric(m, f"{s[m]:.3f}", delta=f"{s[m] - b[m]:+.3f} vs baseline", delta_color="inverse")
+    if model_name == "LSTM":
+        st.subheader("LSTM: predicting Unemployment Rate (%) 1 day ahead (from the LSTM notebook)")
+        l, b = LSTM_RESULTS.loc["LSTM"], LSTM_RESULTS.loc["Mean baseline"]
+        c1, c2, c3 = st.columns(3)
+        for col, m in zip([c1, c2, c3], ["MAE", "RMSE", "MAPE (%)"]):
+            col.metric(m, f"{l[m]:.3f}", delta=f"{l[m] - b[m]:+.3f} vs baseline", delta_color="inverse")
+        st.dataframe(LSTM_RESULTS.style.format("{:.3f}").highlight_min(axis=0, color="#c6efce"))
+        st.info("The LSTM's loss converged to the variance of the data, the same error as always predicting the mean. "
+                "It found no pattern over time, consistent with our EDA finding of no day-to-day persistence. "
+                "These results come from the LSTM notebook, so the indicator and horizon filters don't apply here.")
+    else:
+        res = train_models(indicator, horizon)
+        st.subheader(f"{model_name}: predicting {indicator} {horizon} step(s) ahead (test period)")
+        s, b = res["scores"][model_name], res["scores"]["Mean baseline"]
+        c1, c2, c3 = st.columns(3)
+        for col, m in zip([c1, c2, c3], ["MAE", "RMSE", "MAPE (%)"]):
+            col.metric(m, f"{s[m]:.3f}", delta=f"{s[m] - b[m]:+.3f} vs baseline", delta_color="inverse")
 
-    show_last = st.slider("Show the last N test points", 30, len(res["dates"]), 100)
-    sl = slice(-show_last, None)
-    d, actual, pred = res["dates"][sl], res["actual"][sl], res["preds"][model_name][sl]
-    band = res["band"][model_name]
-    fig, ax = plt.subplots(figsize=(11, 4))
-    ax.plot(d, actual, color="black", lw=1, label="Actual")
-    ax.plot(d, pred, color="C0", lw=2, label=model_name)
-    ax.fill_between(d, pred - band, pred + band, color="C0", alpha=0.15, label="95% interval")
-    if model_name != "Mean baseline":
-        ax.plot(d, res["preds"]["Mean baseline"][sl], "--", color="C1", label="Mean baseline")
-    ax.legend(loc="lower right");
-    ax.set_ylabel(indicator)
-    st.pyplot(fig)
+        show_last = st.slider("Show the last N test points", 30, len(res["dates"]), 100)
+        sl = slice(-show_last, None)
+        d, actual, pred = res["dates"][sl], res["actual"][sl], res["preds"][model_name][sl]
+        band = res["band"][model_name]
+        fig, ax = plt.subplots(figsize=(11, 4))
+        ax.plot(d, actual, color="black", lw=1, label="Actual")
+        ax.plot(d, pred, color="C0", lw=2, label=model_name)
+        ax.fill_between(d, pred - band, pred + band, color="C0", alpha=0.15, label="95% interval")
+        if model_name != "Mean baseline":
+            ax.plot(d, res["preds"]["Mean baseline"][sl], "--", color="C1", label="Mean baseline")
+        ax.legend(loc="lower right");
+        ax.set_ylabel(indicator)
+        st.pyplot(fig)
 
-    if model_name in res["history"]:
-        with st.expander("Training curve"):
-            h = res["history"][model_name]
-            fig, ax = plt.subplots(figsize=(7, 3))
-            ax.plot(h["loss"], label="train loss");
-            ax.plot(h["val_loss"], label="validation loss")
-            ax.set_xlabel("Epoch");
-            ax.set_ylabel("MSE (scaled)");
-            ax.legend()
-            st.pyplot(fig)
+        if model_name in res["history"]:
+            with st.expander("Training curve"):
+                h = res["history"][model_name]
+                fig, ax = plt.subplots(figsize=(7, 3))
+                ax.plot(h["loss"], label="train loss");
+                ax.plot(h["val_loss"], label="validation loss")
+                ax.set_xlabel("Epoch");
+                ax.set_ylabel("MSE (scaled)");
+                ax.legend()
+                st.pyplot(fig)
 
 # ---------------- Tab 3: Model comparison ----------------
 with tab3:
     res = train_models(indicator, horizon)
     table = pd.DataFrame(res["scores"]).T
-    if indicator == "Unemployment Rate (%)" and horizon == 1:
-        table.loc["LSTM (teammate)"] = LSTM_RESULT
     table = table.sort_values("MAE").round(3)
     st.subheader(f"All models: {indicator}, {horizon} step(s) ahead")
     st.dataframe(table.style.format("{:.3f}").highlight_min(axis=0, color="#c6efce"))
-    if "LSTM (teammate)" not in table.index:
-        st.caption("LSTM results are shown for Unemployment Rate, 1 step ahead (the setup used in the LSTM notebook).")
 
     fig, ax = plt.subplots(figsize=(8, 3.2))
     colors = ["#2ca02c" if i == 0 else "#9e9e9e" for i in range(len(table))]
@@ -179,6 +187,11 @@ with tab3:
     ax.set_xlim(0, table["MAE"].max() * 1.15)
     ax.set_xlabel("MAE (lower is better)")
     st.pyplot(fig)
+
+    st.subheader("LSTM results (from the LSTM notebook: unemployment rate, 1 day ahead)")
+    st.dataframe(LSTM_RESULTS.style.format("{:.3f}").highlight_min(axis=0, color="#c6efce"))
+    st.caption("The LSTM's MAE is 0.003 above its mean baseline: no improvement. Its slightly lower MAPE comes from "
+               "predicting a bit below the mean, not from finding a pattern.")
 
     best = table.index[0]
     gap = (table["MAE"].max() - table["MAE"].min()) / table["MAE"].min() * 100

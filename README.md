@@ -10,7 +10,7 @@ It lets you explore economic indicators, run forecasting models and compare them
 - **Filters:** indicator (unemployment, inflation, GDP growth, interest rate, stock index close), date range, model, forecast horizon (1, 7 or 30 steps)
 - **Explore:** time series with a rolling average, summary stats, correlation heatmap
 - **Forecast:** actual vs. predicted with a 95% interval, MAE / RMSE / MAPE vs. the baseline, training curves
-- **Model comparison:** mean baseline, perceptron, neural network and LSTM ranked by error
+- **Model comparison:** mean baseline, perceptron and neural network ranked by error, plus the LSTM results from our LSTM notebook
 - **Conclusions:** key findings and future directions
 
 ## Run it

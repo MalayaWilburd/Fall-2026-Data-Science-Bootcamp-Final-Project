@@ -1,214 +1,282 @@
-# Finance & Economics Forecasting Dashboard
+# Finance & Economics Forecasting Dashboard (monthly)
 # Run with:  streamlit run app.py   (keep finance_economics_dataset.csv in the same folder)
 import os
-
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import mean_absolute_error, mean_squared_error, mean_absolute_percentage_error
+from sklearn.preprocessing import MinMaxScaler
 
 st.set_page_config(page_title="Finance & Economics Forecasting", layout="wide")
 
-# LSTM results from the LSTM notebook (unemployment rate, 1 day ahead, 70/10/20 split)
-LSTM_RESULTS = pd.DataFrame({"MAE": [3.187, 3.190], "RMSE": [3.716, 3.712], "MAPE (%)": [57.47, 55.16]},
-                            index=["Mean baseline", "LSTM"])
-
 MACRO = ["Unemployment Rate (%)", "Inflation Rate (%)", "GDP Growth (%)", "Interest Rate (%)"]
 INDICES = ["S&P 500", "NASDAQ", "Dow Jones"]
-WINDOW = 10
+MODELS = ["Mean baseline", "Perceptron", "Neural Network", "LSTM"]
+COLORS = {"Actual": "#222222", "Mean baseline": "#ff7f0e", "Perceptron": "#1f77b4",
+          "Neural Network": "#2ca02c", "LSTM": "#9467bd"}
+MODEL_INFO = {
+    "Mean baseline": "Always predicts the training average. Any useful model has to beat this.",
+    "Perceptron": "A single neuron: one weight per past month plus a bias. The simplest neural network.",
+    "Neural Network": "Two hidden layers (16 and 8 neurons, ReLU). A bigger version of the perceptron.",
+    "LSTM": "A recurrent network (16 LSTM units) that reads the past 6 months in order, built for sequences.",
+}
+LOOKBACK = 6                   # past months each model sees (same as the LSTM notebook)
+TRAIN_END, VAL_END = 0.7, 0.8  # 70% train / 10% validation / 20% test
 
 
+# ---------------------------------------------------------------- data + models
 @st.cache_data
 def load_data():
     return pd.read_csv("finance_economics_dataset.csv", parse_dates=["Date"]).sort_values("Date")
 
 
-def get_series(df, indicator):
+def get_daily(df, indicator):
     if indicator in MACRO:
         return df.set_index("Date")[indicator]
-    index_name = indicator.replace(" close", "")
-    return df[df["Stock Index"] == index_name].set_index("Date")["Close Price"]
+    return df[df["Stock Index"] == indicator.replace(" close", "")].set_index("Date")["Close Price"]
 
 
-def scores(y, p):
-    return {"MAE": mean_absolute_error(y, p), "RMSE": float(np.sqrt(mean_squared_error(y, p))),
-            "MAPE (%)": 100 * mean_absolute_percentage_error(y, p)}
+def get_monthly(df, indicator):
+    return get_daily(df, indicator).resample("ME").mean().dropna()
 
 
-@st.cache_resource(show_spinner="Training models (a few seconds)...")
+def score(actual, pred):
+    err = actual - pred
+    return {"MAE": float(np.mean(np.abs(err))), "RMSE": float(np.sqrt(np.mean(err ** 2))),
+            "MAPE (%)": float(np.mean(np.abs(err / actual)) * 100)}
+
+
+@st.cache_resource(show_spinner="Training perceptron, neural network and LSTM (about 20 seconds the first time)...")
 def train_models(indicator, horizon):
-    import tensorflow as tf
     from tensorflow import keras
-    keras.utils.set_random_seed(42)
 
-    series = get_series(load_data(), indicator)
-    data = pd.DataFrame({f"lag{k}": series.shift(k - 1) for k in range(WINDOW, 0, -1)})  # last 10 values
-    data["target"] = series.shift(-horizon)  # value `horizon` steps ahead
-    data = data.dropna()
+    monthly = get_monthly(load_data(), indicator)
+    series, dates = monthly.values.astype(float), monthly.index
+    n = len(series)
+    train_end, val_end = int(n * TRAIN_END), int(n * VAL_END)
 
-    n = len(data)
-    i_val, i_test = int(n * 0.7), int(n * 0.8)
-    train, val, test = data.iloc[:i_val], data.iloc[i_val:i_test], data.iloc[i_test:]
-    feats = [c for c in data.columns if c.startswith("lag")]
-    xs, ys = StandardScaler().fit(train[feats]), StandardScaler().fit(train[["target"]])
-    X = {k: xs.transform(v[feats]) for k, v in [("tr", train), ("va", val), ("te", test)]}
-    y_tr, y_va = ys.transform(train[["target"]]).ravel(), ys.transform(val[["target"]]).ravel()
+    scaler = MinMaxScaler().fit(series[:train_end].reshape(-1, 1))       # fit on training months only
+    scaled = scaler.transform(series.reshape(-1, 1)).flatten()
 
-    def build(hidden):
-        m = keras.Sequential([keras.layers.Input(shape=(WINDOW,))] +
-                             [keras.layers.Dense(h, activation="relu") for h in hidden] + [keras.layers.Dense(1)])
-        m.compile(optimizer=keras.optimizers.Adam(1e-3), loss="mse")
-        return m
+    def make_windows(start, end):
+        # target = month t; input = the 6 months ending `horizon` months before t
+        X, y = [], []
+        for t in range(max(start, LOOKBACK + horizon - 1), end):
+            X.append(scaled[t - horizon - LOOKBACK + 1: t - horizon + 1]); y.append(scaled[t])
+        return np.array(X), np.array(y)
 
-    out = {"dates": test.index, "actual": test["target"].values, "preds": {}, "band": {}, "history": {}}
-    mean_pred = np.full(len(test), train["target"].mean())
-    out["preds"]["Mean baseline"] = mean_pred
-    out["band"]["Mean baseline"] = 1.96 * train["target"].std()
-    for name, hidden in [("Perceptron", []), ("Neural Network", [16, 8])]:
-        m = build(hidden)
-        h = m.fit(X["tr"], y_tr, validation_data=(X["va"], y_va), epochs=50, batch_size=32, verbose=0)
-        out["preds"][name] = ys.inverse_transform(m.predict(X["te"], verbose=0)).ravel()
-        train_pred = ys.inverse_transform(m.predict(X["tr"], verbose=0)).ravel()
-        out["band"][name] = 1.96 * np.std(train["target"].values - train_pred)
+    X_tr, y_tr = make_windows(0, train_end)
+    X_va, y_va = make_windows(train_end, val_end)
+    X_te, _ = make_windows(val_end, n)
+    actual = series[val_end:]
+    y_tr_real = scaler.inverse_transform(y_tr.reshape(-1, 1)).flatten()
+    early_stop = lambda: keras.callbacks.EarlyStopping(monitor="val_loss", patience=10, restore_best_weights=True)
+
+    out = {"dates": dates[val_end:], "actual": actual, "train_end_date": dates[train_end],
+           "val_end_date": dates[val_end], "preds": {}, "band": {}, "history": {}, "train_scores": {}}
+    mean = series[:train_end].mean()
+    out["preds"]["Mean baseline"] = np.full(len(actual), mean)
+    out["band"]["Mean baseline"] = 1.96 * series[:train_end].std()
+    out["train_scores"]["Mean baseline"] = score(y_tr_real, np.full(len(y_tr_real), mean))
+
+    def fit(name, model, Xtr, Xva, Xte):
+        h = model.fit(Xtr, y_tr, validation_data=(Xva, y_va), epochs=200, batch_size=8, verbose=0,
+                      callbacks=[early_stop()])
+        inv = lambda X: scaler.inverse_transform(model.predict(X, verbose=0)).flatten()
+        train_pred = inv(Xtr)
+        out["preds"][name] = inv(Xte)
+        out["band"][name] = 1.96 * np.std(y_tr_real - train_pred)
         out["history"][name] = h.history
-    out["scores"] = {k: scores(out["actual"], p) for k, p in out["preds"].items()}
+        out["train_scores"][name] = score(y_tr_real, train_pred)
+
+    np.random.seed(42); keras.utils.set_random_seed(42)       # same order as the perceptron/NN notebook
+    dense = {}
+    for name, hidden in [("Perceptron", []), ("Neural Network", [16, 8])]:
+        dense[name] = keras.Sequential([keras.Input(shape=(LOOKBACK,))] +
+                                       [keras.layers.Dense(h, activation="relu") for h in hidden] +
+                                       [keras.layers.Dense(1)])
+        dense[name].compile(optimizer="adam", loss="mse")
+    for name, m in dense.items():
+        fit(name, m, X_tr, X_va, X_te)
+
+    # LSTM: same recipe as the LSTM notebook (seed 42, LSTM(16) -> Dense(1))
+    np.random.seed(42); keras.utils.set_random_seed(42)
+    lstm = keras.Sequential([keras.Input(shape=(LOOKBACK, 1)), keras.layers.LSTM(16), keras.layers.Dense(1)])
+    lstm.compile(optimizer="adam", loss="mse")
+    seq = lambda X: X.reshape(-1, LOOKBACK, 1)
+    fit("LSTM", lstm, seq(X_tr), seq(X_va), seq(X_te))
+
+    out["scores"] = {k: score(actual, p) for k, p in out["preds"].items()}
     return out
 
 
-df = load_data()
+def style_fig(fig, height=380):
+    fig.update_layout(height=height, margin=dict(l=10, r=10, t=40, b=10), hovermode="x unified",
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0))
+    return fig
 
-# ---------------- Sidebar filters ----------------
+
+# ---------------------------------------------------------------- sidebar
+df = load_data()
 st.sidebar.title("Filters")
 indicator = st.sidebar.selectbox("Indicator", MACRO + [f"{i} close" for i in INDICES])
 dmin, dmax = df["Date"].min().date(), df["Date"].max().date()
-date_range = st.sidebar.slider("Date range (zoom)", min_value=dmin, max_value=dmax, value=(dmin, dmax),
-                               format="MMM YYYY")
-model_name = st.sidebar.selectbox("Model", ["Perceptron", "Neural Network", "LSTM", "Mean baseline"])
-horizon = st.sidebar.radio("Forecast horizon (steps ahead)", [1, 7, 30], horizontal=True)
-st.sidebar.caption("Split: 70% train / 10% validation / 20% test, in time order. Input: last 10 values.")
+date_range = st.sidebar.slider("Date range (Explore tab)", min_value=dmin, max_value=dmax,
+                               value=(dmin, dmax), format="MMM YYYY")
+models = st.sidebar.multiselect("Models to show", MODELS, default=MODELS)
+horizon = st.sidebar.radio("Forecast horizon (months ahead)", [1, 3, 6], horizontal=True)
+st.sidebar.divider()
+st.sidebar.caption("**Setup** (same for every model): daily data averaged into months · input = past 6 months · "
+                   "70% train / 10% validation / 20% test, in time order · baseline = training average.")
 
 st.title("Finance & Economics Forecasting Dashboard")
-st.caption("Explore the indicators, test forecasting models and compare them against a simple baseline.")
+st.caption("Explore the indicators, forecast them month by month with four models, and see whether any model "
+           "beats a simple baseline.")
 
-series = get_series(df, indicator)
 start, end = pd.Timestamp(date_range[0]), pd.Timestamp(date_range[1])
-window = series.loc[start:end]
+daily = get_daily(df, indicator).loc[start:end]
+monthly = get_monthly(df, indicator).loc[start:end]
 
-tab1, tab2, tab3, tab4 = st.tabs(["1. Explore", "2. Forecast", "3. Model comparison", "4. Conclusions"])
+tab1, tab2, tab3, tab4 = st.tabs(["Explore", "Forecast", "Model comparison", "Conclusions"])
 
-# ---------------- Tab 1: Explore ----------------
+# ---------------------------------------------------------------- Tab 1: Explore
 with tab1:
-    st.subheader(f"{indicator}: {date_range[0]:%b %Y} to {date_range[1]:%b %Y}")
-    roll = st.slider("Rolling average window (days)", 7, 90, 30)
-    fig, ax = plt.subplots(figsize=(11, 3.8))
-    ax.plot(window.index, window.values, lw=0.7, alpha=0.5, label="daily")
-    ax.plot(window.index, window.rolling(roll).mean(), lw=2, label=f"{roll}-day rolling average")
-    ax.legend(loc="upper left");
-    ax.set_ylabel(indicator)
-    st.pyplot(fig)
+    st.subheader(f"{indicator}: {date_range[0]:%b %Y} – {date_range[1]:%b %Y}")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Monthly average", f"{monthly.mean():,.2f}")
+    c2.metric("Lowest month", f"{monthly.min():,.2f}")
+    c3.metric("Highest month", f"{monthly.max():,.2f}")
+    c4.metric("Month-to-month autocorrelation", f"{monthly.autocorr(1):.2f}",
+              help="How similar each month is to the previous one. Real economic data is usually close to 1.")
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Average", f"{window.mean():,.2f}")
-    c2.metric("Std deviation", f"{window.std():,.2f}")
-    c3.metric("Day-to-day autocorrelation", f"{window.autocorr(1):.2f}",
-              help="How similar each value is to the previous one. Real economic data would be close to 1.")
+    show_daily = st.toggle("Show daily values behind the monthly average", value=True)
+    fig = go.Figure()
+    if show_daily:
+        fig.add_trace(go.Scatter(x=daily.index, y=daily.values, name="Daily", mode="lines",
+                                 line=dict(width=0.6, color="rgba(31,119,180,0.3)")))
+    fig.add_trace(go.Scatter(x=monthly.index, y=monthly.values, name="Monthly average", mode="lines+markers",
+                             line=dict(width=2.5, color=COLORS["Mean baseline"]), marker=dict(size=5)))
+    fig.update_yaxes(title=indicator)
+    st.plotly_chart(style_fig(fig, 420), use_container_width=True)
+    st.caption("Tip: drag on the chart to zoom, double-click to reset.")
 
-    st.subheader("Correlation between key variables")
-    key = df.set_index("Date").loc[start:end, ["Close Price"] + MACRO]
-    fig, ax = plt.subplots(figsize=(6, 4.5))
-    sns.heatmap(key.corr(), annot=True, fmt=".2f", cmap="coolwarm", vmin=-1, vmax=1, ax=ax)
+    st.subheader("How the key variables relate (monthly averages)")
+    key = df.set_index("Date").loc[start:end, ["Close Price"] + MACRO].resample("ME").mean()
+    key.columns = ["Close Price", "Unemployment", "Inflation", "GDP Growth", "Interest Rate"]
     c1, c2 = st.columns([3, 2])
-    c1.pyplot(fig)
-    c2.info("All correlations are close to 0: the indicators move independently of each other, "
-            "and each one has almost no memory of its previous value.")
+    heat = px.imshow(key.corr().round(2), text_auto=True, color_continuous_scale="RdBu_r", zmin=-1, zmax=1,
+                     aspect="auto")
+    c1.plotly_chart(style_fig(heat, 420), use_container_width=True)
+    c2.info("**What to look for:** values near ±1 mean two variables move together. Here every correlation is "
+            "weak, so the indicators move largely independently, and each one has little memory of the previous "
+            "month. That's why forecasting is hard on this dataset.")
 
-# ---------------- Tab 2: Forecast ----------------
+# ---------------------------------------------------------------- Tab 2: Forecast
 with tab2:
-    if model_name == "LSTM":
-        st.subheader("LSTM: predicting Unemployment Rate (%) 1 day ahead (from the LSTM notebook)")
-        l, b = LSTM_RESULTS.loc["LSTM"], LSTM_RESULTS.loc["Mean baseline"]
-        c1, c2, c3 = st.columns(3)
-        for col, m in zip([c1, c2, c3], ["MAE", "RMSE", "MAPE (%)"]):
-            col.metric(m, f"{l[m]:.3f}", delta=f"{l[m] - b[m]:+.3f} vs baseline", delta_color="inverse")
-        st.dataframe(LSTM_RESULTS.style.format("{:.3f}").highlight_min(axis=0, color="#c6efce"))
-        st.info("The LSTM's loss converged to the variance of the data, the same error as always predicting the mean. "
-                "It found no pattern over time, consistent with our EDA finding of no day-to-day persistence. "
-                "These results come from the LSTM notebook, so the indicator and horizon filters don't apply here.")
+    if not models:
+        st.warning("Pick at least one model in the sidebar.")
     else:
         res = train_models(indicator, horizon)
-        st.subheader(f"{model_name}: predicting {indicator} {horizon} step(s) ahead (test period)")
-        s, b = res["scores"][model_name], res["scores"]["Mean baseline"]
-        c1, c2, c3 = st.columns(3)
-        for col, m in zip([c1, c2, c3], ["MAE", "RMSE", "MAPE (%)"]):
-            col.metric(m, f"{s[m]:.3f}", delta=f"{s[m] - b[m]:+.3f} vs baseline", delta_color="inverse")
+        st.subheader(f"Predicting {indicator}, {horizon} month(s) ahead, on the 20% test months")
 
-        show_last = st.slider("Show the last N test points", 30, len(res["dates"]), 100)
-        sl = slice(-show_last, None)
-        d, actual, pred = res["dates"][sl], res["actual"][sl], res["preds"][model_name][sl]
-        band = res["band"][model_name]
-        fig, ax = plt.subplots(figsize=(11, 4))
-        ax.plot(d, actual, color="black", lw=1, label="Actual")
-        ax.plot(d, pred, color="C0", lw=2, label=model_name)
-        ax.fill_between(d, pred - band, pred + band, color="C0", alpha=0.15, label="95% interval")
-        if model_name != "Mean baseline":
-            ax.plot(d, res["preds"]["Mean baseline"][sl], "--", color="C1", label="Mean baseline")
-        ax.legend(loc="lower right");
-        ax.set_ylabel(indicator)
-        st.pyplot(fig)
+        # metric cards, one column per selected model
+        cols = st.columns(len(models))
+        base = res["scores"]["Mean baseline"]
+        for col, m in zip(cols, models):
+            s = res["scores"][m]
+            col.markdown(f"**{m}**")
+            delta = None if m == "Mean baseline" else f"{s['MAE'] - base['MAE']:+.3f} vs baseline"
+            col.metric("MAE", f"{s['MAE']:.3f}", delta=delta, delta_color="inverse")
+            col.caption(f"RMSE {s['RMSE']:.3f} · MAPE {s['MAPE (%)']:.2f}%")
 
-        if model_name in res["history"]:
-            with st.expander("Training curve"):
-                h = res["history"][model_name]
-                fig, ax = plt.subplots(figsize=(7, 3))
-                ax.plot(h["loss"], label="train loss");
-                ax.plot(h["val_loss"], label="validation loss")
-                ax.set_xlabel("Epoch");
-                ax.set_ylabel("MSE (scaled)");
-                ax.legend()
-                st.pyplot(fig)
+        c1, c2 = st.columns([3, 1])
+        band_model = c2.selectbox("Show 95% interval for", ["None"] + models,
+                                  index=1 + models.index("LSTM") if "LSTM" in models else 0)
+        fig = go.Figure()
+        d = res["dates"]
+        if band_model != "None":
+            p, b = res["preds"][band_model], res["band"][band_model]
+            fig.add_trace(go.Scatter(x=list(d) + list(d[::-1]), y=list(p + b) + list((p - b)[::-1]),
+                                     fill="toself", fillcolor="rgba(148,103,189,0.15)", line=dict(width=0),
+                                     name=f"95% interval ({band_model})", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=d, y=res["actual"], name="Actual", mode="lines+markers",
+                                 line=dict(color=COLORS["Actual"], width=1.5), marker=dict(size=6)))
+        for m in models:
+            fig.add_trace(go.Scatter(x=d, y=res["preds"][m], name=m, mode="lines",
+                                     line=dict(color=COLORS[m], width=2.5 if m != "Mean baseline" else 2,
+                                               dash="dash" if m == "Mean baseline" else "solid")))
+        fig.update_yaxes(title=indicator)
+        c1.plotly_chart(style_fig(fig, 430), use_container_width=True)
+        c2.markdown("**About the models**")
+        for m in models:
+            c2.caption(f"**{m}:** {MODEL_INFO[m]}")
 
-# ---------------- Tab 3: Model comparison ----------------
+        st.subheader("Training curves")
+        trained = [m for m in models if m in res["history"]]
+        if trained:
+            curve_model = st.radio("Model", trained, horizontal=True, index=len(trained) - 1)
+            h = res["history"][curve_model]
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(y=h["loss"], name="Train loss", mode="lines"))
+            fig.add_trace(go.Scatter(y=h["val_loss"], name="Validation loss", mode="lines"))
+            fig.update_xaxes(title="Epoch"); fig.update_yaxes(title="MSE (scaled)")
+            st.plotly_chart(style_fig(fig, 320), use_container_width=True)
+            st.caption("If validation loss stops improving while training loss keeps falling, the model is "
+                       "memorising noise (overfitting). Training stops early once validation loss hasn't improved "
+                       "for 10 epochs.")
+
+# ---------------------------------------------------------------- Tab 3: Model comparison
 with tab3:
     res = train_models(indicator, horizon)
-    table = pd.DataFrame(res["scores"]).T
-    table = table.sort_values("MAE").round(3)
-    st.subheader(f"All models: {indicator}, {horizon} step(s) ahead")
-    st.dataframe(table.style.format("{:.3f}").highlight_min(axis=0, color="#c6efce"))
+    st.subheader(f"All models: {indicator}, {horizon} month(s) ahead")
+    metric = st.radio("Rank by", ["MAE", "RMSE", "MAPE (%)"], horizontal=True)
+    table = pd.DataFrame(res["scores"]).T.loc[MODELS].sort_values(metric)
 
-    fig, ax = plt.subplots(figsize=(8, 3.2))
-    colors = ["#2ca02c" if i == 0 else "#9e9e9e" for i in range(len(table))]
-    bars = ax.barh(table.index[::-1], table["MAE"][::-1], color=colors[::-1])
-    ax.bar_label(bars, fmt="%.3f", padding=3);
-    ax.set_xlim(0, table["MAE"].max() * 1.15)
-    ax.set_xlabel("MAE (lower is better)")
-    st.pyplot(fig)
-
-    st.subheader("LSTM results (from the LSTM notebook: unemployment rate, 1 day ahead)")
-    st.dataframe(LSTM_RESULTS.style.format("{:.3f}").highlight_min(axis=0, color="#c6efce"))
-    st.caption("The LSTM's MAE is 0.003 above its mean baseline: no improvement. Its slightly lower MAPE comes from "
-               "predicting a bit below the mean, not from finding a pattern.")
-
+    c1, c2 = st.columns([2, 3])
+    c1.dataframe(table.style.format("{:.3f}").highlight_min(axis=0, color="#c6efce"), use_container_width=True)
     best = table.index[0]
-    gap = (table["MAE"].max() - table["MAE"].min()) / table["MAE"].min() * 100
-    st.success(f"Best model: **{best}**. All models are within {gap:.1f}% of each other on MAE.")
+    base_val = table.loc["Mean baseline", metric]
+    beaten = [m for m in table.index if m != "Mean baseline" and table.loc[m, metric] < base_val]
+    if beaten:
+        c1.success(f"Best: **{best}**. Beat the baseline on {metric}: {', '.join(beaten)}.")
+    else:
+        c1.warning(f"Best: **{best}**. No model beats the mean baseline on {metric}.")
 
-# ---------------- Tab 4: Conclusions ----------------
+    bar = px.bar(table.reset_index().rename(columns={"index": "Model"}), x=metric, y="Model", orientation="h",
+                 color="Model", color_discrete_map=COLORS, text=table[metric].round(3).values)
+    bar.add_vline(x=base_val, line_dash="dash", line_color=COLORS["Mean baseline"],
+                  annotation_text="baseline", annotation_position="top")
+    bar.update_layout(showlegend=False, yaxis=dict(categoryorder="total descending"))
+    c2.plotly_chart(style_fig(bar, 320), use_container_width=True)
+
+    st.subheader("Train vs. test error (overfitting check)")
+    tt = pd.DataFrame({"Train MAE": {m: res["train_scores"][m]["MAE"] for m in MODELS},
+                       "Test MAE": {m: res["scores"][m]["MAE"] for m in MODELS}}).reset_index(names="Model")
+    tt = tt.melt(id_vars="Model", var_name="Set", value_name="MAE")
+    fig = px.bar(tt, x="Model", y="MAE", color="Set", barmode="group", text=tt["MAE"].round(3))
+    st.plotly_chart(style_fig(fig, 340), use_container_width=True)
+    st.caption("A model with much lower train error than test error has memorised the training months.")
+
+# ---------------------------------------------------------------- Tab 4: Conclusions
 with tab4:
-    st.subheader("Key takeaways")
+    res_u = train_models("Unemployment Rate (%)", 1)
+    s = pd.DataFrame(res_u["scores"]).T.loc[MODELS]
+    st.subheader("Key takeaways (unemployment, next month)")
+    c = st.columns(4)
+    for col, m in zip(c, MODELS):
+        col.metric(m, f"MAE {s.loc[m, 'MAE']:.3f}")
     st.markdown("""
-- **No model beats the mean baseline.** From a single neuron to an LSTM, every model ends up predicting
-  close to the average.
-- **More complexity doesn't help.** The data has no pattern over time (autocorrelation ≈ 0), so there is
-  nothing for a model to learn.
-- **This confirms our EDA:** the dataset is synthetic. Values jump unrealistically from day to day and the
-  indicators aren't related to each other.
+- **No model beats the mean baseline.** The LSTM, perceptron and neural network all have higher error than simply
+  predicting the training average.
+- **More complexity doesn't help.** The data has no month-to-month pattern, so there is nothing for a model to learn.
+  Try other indicators and horizons in the sidebar: the result is the same.
+- **This confirms our EDA:** the dataset is synthetic. Values jump unrealistically and the indicators aren't related
+  to each other.
 
 **Future direction:** run the same pipeline on real data (S&P 500 prices and FRED macro indicators such as
-unemployment, CPI and the Fed funds rate). Real data changes slowly and has real relationships, so the models
-would have patterns to learn.
+unemployment, CPI and the Fed funds rate). Real unemployment changes slowly from month to month, so the models would
+have patterns to learn.
 """)
